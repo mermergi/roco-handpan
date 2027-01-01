@@ -129,10 +129,76 @@ app/src/com/handpan/autoplay/
 **参数为什么放在演奏页**：调性和弦上限这些是会边调边看的，放在曲目名下面改动即时反映到预览，
 比"跳到设置页改完再退回来"直接得多。设置页只留一次配好就不再动的东西（权限、校准）。
 
-顺序 / 随机演奏的衔接在演奏页：一次演奏完成且模式不是"单曲"时，从 `SongLibrary` 取下一首，
+顺序 / 随机演奏的衔接在演奏页：一次演奏完成且模式不是"单曲"时，从
+`SongLibrary.listInGroup(当前分组)` 取下一首（`PlaylistNavigator.indicesInGroup` 决定边界），
 优先读存档（秒切），没有存档才回到解析流程，然后重新走倒计时。
 
 ## 关键设计
+
+### 分组是锚定乐器的实体
+
+`song_groups` 存 `[{name, instrument}]`；`SongLibrary.groupSpecs()` 负责旧格式迁移：老版本挂在曲目上的
+组名转成实体、无分组的曲目划进 `DEFAULT_GROUP`（现名「手碟」，固定锚定 `HAND_PAN_9`）。`loadGroups()` 还会保证内置
+`DIANTIAN_GROUP`（固定锚定 `HAND_PAN_15`）存在；`isBuiltInGroup()` 保护两者不被改名、删除或改锚点。
+旧名「默认分组」由 `LEGACY_DEFAULT_GROUP` 兼容：`loadGroups()` 丢弃旧组让「手碟」补位，
+`storedGroup()` 在读曲目时映射组名，`AppPrefs.getActiveGroup()/getImportGroup()` 映射选中值，
+`groupOrder()` 回退读旧顺序键、`setGroupOrder()` 保存时清掉它，所以旧安装的曲目、上次选择和播放顺序都不丢。
+删组走 `SongsActivity.confirmRemoveGroup()` 二级确认：`SongLibrary.removeGroup()` 返回被删曲目 URI，
+调用方清 `SongCache` 与 `Session`；曲目不迁回「手碟」分组，当前选中分组回退到 `DEFAULT_GROUP`。
+分组选择里没有「全部曲目」项，`GROUP_ALL` 只是内部哨兵，`getActiveGroup()` 读到旧值会映射到「手碟」。
+切换分组由 `MainActivity.applyGroup()` → `autoSelectFirstInGroup()` 完成：读同一份
+`SongLibrary.listInGroup()` 顺序取第 0 首，用 `SongOpener` 载入，**组内顺序第一首 = 切组后的当前曲目**，
+不会出现"选了分组但没选曲"。`SongOpener` 是录音 / 存档 / 重新解析这条链路的唯一入口，
+曲目库点选、连播换歌、切组自动选曲都调它。
+`AppPrefs.getActiveGroup()`
+记住当前分组；`MainActivity.applyGroup()` 一次切换分组 + `AppPrefs.setInstrumentId()`，
+因此 `PadMapper.spec()`、`AutoDetect`、`JianpuParser`、`TapPlanner`、`AppPrefs.maxChordOptions()`
+和预览全部跟着变。锚点只在曲目库 `SongsActivity.chooseGroupInstrument()` 里切换
+（`SongLibrary.anchorGroupToInstrument()`）；首页 / 设置页手动换乐器只是临时覆盖，不改分组绑定。
+导入流程在曲目库单页完成：文件选择 / `UrlImporter` 只把 Uri 交给 `SongsActivity.showImportConfirm()`，
+一个小对话框用 `AppPrefs.getImportGroup()` 预选上次分组；点【确认导入】后才写入 `setImportGroup()`、
+切换该组锚定乐器并调用 `parse()` → `SongLibrary.add(...)`。因此"获取"和"导入"是分开的两步。
+
+组内播放顺序存在 `SongLibrary.KEY_ORDER + 组名`（URI 的 JSON 数组），由 ✎ 组设置 →
+`SongsActivity.reorderGroup()` 的小窗口调整；内置分组的 ✎ 直接开这个窗口，没有多余的解释页。
+`SongLibrary.listInGroup()` 统一过 `PlaylistNavigator.applyOrder()`：保存顺序里的曲目优先，
+新导入 / 未列出的按导入顺序接在后面。
+曲目库显示编号、`MainActivity.playlist()`、组内循环、组内随机、悬浮条换歌都读这一份顺序，
+因此"显示顺序 = 播放顺序"。改名迁移顺序键，删组清除顺序键，`clear()` 清掉所有组的顺序键。
+`TestGroupOrder` 覆盖逆序、部分排序、失效 / 重复 / null 顺序项、空列表等边界。
+
+校准坐标按**槽位序号**共享（`AppPrefs.padKey()` 不带模板 id），每次点击即 `setPad()` 落盘；
+`migrateCalibration()` 把旧版按模板隔离的坐标搬到共享键。切换模板不再清校准，只有键位更多的模板
+需要补点新增的槽位。
+
+### 两种乐器是两套规则
+
+`Instruments.Spec` 是每个模板的**唯一规则表**：键位（音级、八度、绝对音高、标签）和解析策略
+（音级/固定音高模式、调性检测、简谱八度记号、九键谱直读、和弦上限、音域范围）都在这里。
+`PadMapper.spec()` 返回当前生效的那份，切换模板时整套一起换。
+
+| 规则点 | 手碟（9 键） | 天钿变声器（15 键） |
+|---|---|---|
+| 键位表 | `PITCH_9` / `DEGREE_9` / `OCTAVE_9`，已按游戏内乐器对齐 | `PITCH_15` 等，按 15 键声音实录测出（3×5 屏幕顺序） |
+| 解析模式 | 音级 + 调性，可换音级补音准 | 固定音高直接匹配键位 |
+| 调性检测 | 开（`AutoDetect` → `KeyDetector`） | 关，用 `fixedRootPc` |
+| 简谱八度记号 | 忽略 | 生效（`JianpuParser.octaveShift`） |
+| 九键谱直读 | 开 | 关 |
+| 和弦上限 | 9 | 5 |
+
+调用链：`SongLoader` → `JianpuParser.parse(..., PadMapper.spec())`；`AutoDetect` 按 spec 决定
+是否检测调性；`PadMapper` 按 `degreeMode` 走音级映射或固定音高映射；`TapPlanner` 和
+`AppPrefs.maxChordOptions()` 按 `spec.maxChord` 裁和弦；校准坐标由 `AppPrefs.padKey()` 按槽位序号共享。
+
+**15 键实测**：从游戏内 15 键声音视频提取音轨，按能量包络定位 15 次击键，每次取基频及其谐波列
+（如 523.9 / 1051.4 / 1570.2 Hz = C5），再与键面数字和高低八度点交叉验证。
+`PITCH_15` 存的是相对 C4 = 中音 1 = MIDI 60 的绝对半音偏移，槽位顺序就是屏幕顺序
+（左到右、上到下），因此 `LABEL_15` / `SHORT_15` 也按这个顺序，校准提示与键面一致。
+
+固定音高乐器不能跟着调性/音区移调，所以 `PadMapper.directSlot()`、`midiForSlot()` 直接模式与
+`tonicFor()` 都锚定 `SPEC.tabTonicMidi`（60），忽略传入的 `rootPc` / `tonicMidi`；首页的调性选择在
+固定音高模板下锁成 C 且不可点。`TestInstrumentRules` 锁定实测音位表、15 键音高-键位逐一往返、
+简谱高低八度点落到真实键位、以及"换调性不改键位"，同时保证手碟行为不回退。
 
 ### 九个键是带八度的
 
@@ -157,6 +223,28 @@ app/src/com/handpan/autoplay/
 `HandpanAccessibilityService.tapAll()` 用**一次多 stroke 手势**同时按下（真多点触控，不是快速连点）。
 一组最多 4 个键，再多会糊。
 
+和弦上限的选项由 `AppPrefs.maxChordOptions()` 按当前 `spec.maxChord` 生成（手碟 1..6 与 9，天钿 1..5）。
+`MainActivity.refreshChordOptions()` 必须在重建 adapter **之前**读出已存值，并在重建期间摘掉选择监听：
+`setAdapter` 会立刻触发 `onItemSelected(0)`，否则每次切换分组/乐器都会把上限悄悄写成「1 个键」。
+`AppPrefs.K_CHORD_RECOVERED` 做一次性修复，把旧版已被写成 1 的值恢复成默认 4；之后用户主动选 1 会被尊重。
+
+### 长按（连续「啊」）
+
+每个键长按会持续发声。`TapPlanner.Hit` 在 `slots` 之外带一条并行的 `holdMs`，
+由选中该键的音符时值换算（除以速度倍数）；≥ 180ms 才算长按，短的仍是 24ms 点击。
+`HandpanAccessibilityService.tapAll(xs, ys, holdMs)` 让**同一个 GestureDescription 里每条 stroke
+有自己的 duration**，起点都是 0，因此"多个键同时长按""同一次和弦里有的长按有的短按"都是一次真多点手势。
+
+`dispatchGesture` 会取消正在进行的整个手势，所以长按不能伸进下一次点击：
+`TapPlanner.applyHoldLimits()` 把每个 hold 剪到 `下一次击键间隔 - 40ms`、并夹在 4000ms 内，
+间隔不够就直接退回短按。服务再按 `getMaxGestureDuration()` 夹一次。暂停/停止时
+`HandpanAccessibilityService.cancelHold()` 用一次极短点击顶掉在飞的长按，避免「啊」拖尾。
+预览用 `~` 标出长按，`TestLongPress` 覆盖速度、截断、上限、和弦各键独立时长与不越界。
+
+校准浮层的提示改成**左下角小卡片**（右下角留给【取消】），不再用占满宽度的顶部黑条盖住游戏顶部按钮，
+也不再给整屏加暗色蒙层。**捕获窗口仍覆盖全屏**：顶部那排琴键本来就要校准，把窗口下移会让顶部点击收不到，
+所以只挪提示、不缩小触摸区。卡片和取消按钮自身吃掉点击，不会误记成琴键坐标。
+
 ### 音频转谱的定位
 
 YIN 是**单音**检测器，喂整首混音会锁到贝斯和底鼓。分析频段收窄到 **120–1000 Hz** 后
@@ -172,6 +260,7 @@ YIN 是**单音**检测器，喂整首混音会锁到贝斯和底鼓。分析频
 - 只支持单音旋律输入；和弦会被分组，但复调音乐仍会失真。
 - 音频最多分析 5 分钟。
 - `dispatchGesture` 每次点击有几十毫秒系统开销，极快的十六分音符不稳。
+- 长按靠系统手势的 stroke 时长实现；`dispatchGesture` 没有取消接口，所以下一次手势会打断上一次，长按必须剪到下一击之前（见上）。
 - 目标游戏若带内核级反作弊或无障碍监测，可能收不到注入的点击。
 
 ## 测试
@@ -187,6 +276,7 @@ TestHitTester   10 项   触摸坐标 → 琴键匹配（范围、取最近、�
 TestPadGeometry  8 项   琴键半径推算（过密/过疏被夹住、只有一个键、完全重合、真实布局）
 TestGroups      15 项   待按分组（同时按合并、编号跟队列、同键重复、过期丢弃）
 TestSpeed       14 项   倍速虚拟时钟（变速/循环切换/时间倒退/超长间隔截断）
+TestLongPress   12 项   长按换算/速度/截断/上限/和弦各键独立时长/多键同时长按/不越界
 ```
 
 MIDI 固件由 `tests/gen_fixtures.py` 逐字节生成，不联网、不依赖库。需要 Android 的部分
@@ -238,3 +328,12 @@ APK 只放 Release，不放代码树。
 
 `SongLibrary` 依赖 Android 的 SharedPreferences 与 org.json，`UrlImporter` 需要网络与 `Context`，
 无法在纯 JVM 中测试，仅有编译与打包检查覆盖。
+
+
+## 页面分层与栅格约束
+
+- 主页面：一层是「当前曲目与状态」，一层是「演奏参数」，一层是「操作按钮」，一层是「曲目库/设置/练习」入口；每层内部用 `GridLayout`，列宽按权重分配，避免横向 `LinearLayout` 把长按钮挤成不可点。
+- 曲目库：导入入口、状态、列表、底部操作分成独立层；底部操作是左侧返回、右侧清空。
+- 练习 / 录制：模式切换、曲目/倍速、判分开关、开始/结束、状态与帮助各自分层；返回按钮固定在页首左上。
+- 设置：返回、权限状态、权限/校准按钮网格、说明文字分层；无障碍连接状态与最近连接时间直接显示在权限状态里，便于区分「关闭」与「开但未连」。
+- 所有列表型页面不在纵向滚动容器里放固定高度的横排按钮组，统一使用 GridLayout + 明确列权重的栅格单元。

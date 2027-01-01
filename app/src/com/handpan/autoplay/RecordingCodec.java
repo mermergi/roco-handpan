@@ -108,7 +108,7 @@ public final class RecordingCodec {
             try {
                 int slot = Integer.parseInt(line.substring(0, comma).trim());
                 long at = Long.parseLong(line.substring(comma + 1).trim());
-                if (slot >= 0 && slot < PadMapper.SLOTS && at >= 0) {
+                if (slot >= 0 && slot < PadMapper.slotCount() && at >= 0) {
                     hits.add(new Hit(slot, at));
                 }
             } catch (NumberFormatException ignored) {

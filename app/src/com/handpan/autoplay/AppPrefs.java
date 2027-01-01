@@ -12,10 +12,22 @@ import android.content.SharedPreferences;
 public final class AppPrefs {
 
     private static final String FILE = "handpan_prefs";
+    /** Kept for callers that allocate fixed default arrays; use {@link #slotCount} for live access. */
     public static final int SLOTS = PadMapper.SLOTS;
+
+    public static int slotCount() {
+        return PadMapper.slotCount();
+    }
 
     private static final String K_X = "pad_x_";
     private static final String K_Y = "pad_y_";
+    /**
+     * Calibration is shared by every instrument: slot N is the Nth key on screen, no matter which
+     * template is active. Calibrating once is enough; switching templates never wipes it.
+     */
+    private static String padKey(String stem, int slot) {
+        return stem + slot;
+    }
     private static final String K_CAL_W = "cal_display_w";
     private static final String K_CAL_H = "cal_display_h";
     private static final String K_KEY = "key_name";
@@ -24,7 +36,14 @@ public final class AppPrefs {
     private static final String K_USE_ZERO = "use_zero";
     private static final String K_LAYOUT = "layout_version";
     private static final String K_MODE = "play_mode";
+    private static final String K_ACTIVE_GROUP = "active_group";
+    private static final String K_IMPORT_GROUP = "import_group";
     private static final String K_CHORD = "chord_limit";
+    /** One-time repair for the spinner rebuild that used to overwrite the limit with 1. */
+    private static final String K_CHORD_RECOVERED = "chord_recovered_v1";
+    private static final String K_INSTRUMENT = "instrument_id";
+    private static final String K_A11Y_PREF = "accessibility_preferred";
+    private static final String K_A11Y_SEEN = "accessibility_last_seen";
 
     /** How many pads may be pressed together. The instrument has nine; more than that is moot. */
     public static final int[] MAX_CHORD_OPTIONS = {1, 2, 3, 4, 5, 6, 9};
@@ -49,19 +68,51 @@ public final class AppPrefs {
         return PadMapper.labelOf(slot);
     }
 
+    /** Human name of the active instrument template. */
+    public static String instrumentName(Context c) {
+        int id = getInstrumentId(c);
+        for (int i = 0; i < Instruments.ALL.length; i++) {
+            if (Instruments.ALL[i].id == id) return Instruments.names()[i];
+        }
+        return Instruments.names()[0];
+    }
+
     public static void setPad(Context c, int slot, float x, float y) {
-        sp(c).edit().putFloat(K_X + slot, x).putFloat(K_Y + slot, y).apply();
+        sp(c).edit()
+                .putFloat(padKey(K_X, slot), x)
+                .putFloat(padKey(K_Y, slot), y)
+                .apply();
     }
 
     /** @return {x, y} or null when this slot has not been calibrated. */
     public static float[] getPad(Context c, int slot) {
         SharedPreferences p = sp(c);
-        if (!p.contains(K_X + slot)) return null;
-        return new float[]{p.getFloat(K_X + slot, 0f), p.getFloat(K_Y + slot, 0f)};
+        if (!p.contains(padKey(K_X, slot))) return null;
+        return new float[]{p.getFloat(padKey(K_X, slot), 0f),
+                p.getFloat(padKey(K_Y, slot), 0f)};
+    }
+
+    /** One-time copy of the old per-template calibration into the shared keys. */
+    private static void migrateCalibration(Context c) {
+        SharedPreferences p = sp(c);
+        SharedPreferences.Editor e = null;
+        for (int inst = 0; inst < Instruments.ALL.length; inst++) {
+            int id = Instruments.ALL[inst].id;
+            for (int s = 0; s < Instruments.ALL[inst].slots; s++) {
+                String scopedX = K_X + "i" + id + "_" + s;
+                String scopedY = K_Y + "i" + id + "_" + s;
+                if (p.contains(scopedX) && !p.contains(padKey(K_X, s))) {
+                    if (e == null) e = p.edit();
+                    e.putFloat(padKey(K_X, s), p.getFloat(scopedX, 0f));
+                    e.putFloat(padKey(K_Y, s), p.getFloat(scopedY, 0f));
+                }
+            }
+        }
+        if (e != null) e.apply();
     }
 
     public static boolean hasCalibration(Context c) {
-        for (int i = 0; i < SLOTS; i++) {
+        for (int i = 0; i < slotCount(); i++) {
             if (getPad(c, i) == null) return false;
         }
         return true;
@@ -69,7 +120,7 @@ public final class AppPrefs {
 
     public static int calibratedCount(Context c) {
         int n = 0;
-        for (int i = 0; i < SLOTS; i++) {
+        for (int i = 0; i < slotCount(); i++) {
             if (getPad(c, i) != null) n++;
         }
         return n;
@@ -77,9 +128,18 @@ public final class AppPrefs {
 
     public static void clearCalibration(Context c) {
         SharedPreferences.Editor e = sp(c).edit();
-        for (int i = 0; i < SLOTS; i++) {
+        // Clean legacy unscoped slots too; old installs used them before templates existed.
+        for (int i = 0; i < 32; i++) {
             e.remove(K_X + i);
             e.remove(K_Y + i);
+        }
+        // Templates share the same preference file, so wipe every template's scoped keys too.
+        for (int inst = 0; inst < Instruments.ALL.length; inst++) {
+            int id = Instruments.ALL[inst].id;
+            for (int i = 0; i < Instruments.ALL[inst].slots; i++) {
+                e.remove(K_X + "i" + id + "_" + i);
+                e.remove(K_Y + "i" + id + "_" + i);
+            }
         }
         e.apply();
     }
@@ -160,13 +220,13 @@ public final class AppPrefs {
 
     /** Play just the selected song, then stop. */
     public static final int MODE_SINGLE = 0;
-    /** After each song, continue with the next entry in the song list. */
+    /** After each song, continue with the next entry of the active group, wrapping inside it. */
     public static final int MODE_SEQUENCE = 1;
-    /** After each song, continue with a random other entry. */
+    /** After each song, continue with a random other entry of the active group. */
     public static final int MODE_RANDOM = 2;
 
     /** Labels for the mode spinner, indexed by the MODE_* constants. */
-    public static final String[] MODE_LABELS = {"单曲循环", "顺序演奏（接下一首）", "随机演奏"};
+    public static final String[] MODE_LABELS = {"单曲循环", "组内循环（接下一首）", "组内随机演奏"};
 
     public static int getPlayMode(Context c) {
         return sp(c).getInt(K_MODE, MODE_SINGLE);
@@ -174,6 +234,36 @@ public final class AppPrefs {
 
     public static void setPlayMode(Context c, int mode) {
         sp(c).edit().putInt(K_MODE, mode).apply();
+    }
+
+    // ---------------------------------------------------------------- active group
+
+    /** Group used for chained playback and the floating next/previous controls. */
+    public static String getActiveGroup(Context c) {
+        String g = sp(c).getString(K_ACTIVE_GROUP, SongLibrary.DEFAULT_GROUP);
+        // Old installs used "" for 未分组, "*" for 全部曲目, and 默认分组 for the built-in 手碟 group.
+        return g == null || g.length() == 0 || SongLibrary.GROUP_ALL.equals(g)
+                || SongLibrary.LEGACY_DEFAULT_GROUP.equals(g)
+                ? SongLibrary.DEFAULT_GROUP : g;
+    }
+
+    public static void setActiveGroup(Context c, String group) {
+        sp(c).edit().putString(K_ACTIVE_GROUP,
+                group == null || SongLibrary.LEGACY_DEFAULT_GROUP.equals(group)
+                        ? SongLibrary.DEFAULT_GROUP : group).apply();
+    }
+
+    /** Last group picked in the import dialog, pre-selected next time. */
+    public static String getImportGroup(Context c) {
+        String g = sp(c).getString(K_IMPORT_GROUP, SongLibrary.DEFAULT_GROUP);
+        return g == null || g.length() == 0 || SongLibrary.LEGACY_DEFAULT_GROUP.equals(g)
+                ? SongLibrary.DEFAULT_GROUP : g;
+    }
+
+    public static void setImportGroup(Context c, String group) {
+        sp(c).edit().putString(K_IMPORT_GROUP,
+                group == null || SongLibrary.LEGACY_DEFAULT_GROUP.equals(group)
+                        ? SongLibrary.DEFAULT_GROUP : group).apply();
     }
 
     /**
@@ -184,10 +274,77 @@ public final class AppPrefs {
      * {@code GestureDescription.getMaxStrokeCount()}.
      */
     public static int getChordLimit(Context c) {
-        return sp(c).getInt(K_CHORD, DEFAULT_CHORD);
+        SharedPreferences p = sp(c);
+        if (!p.getBoolean(K_CHORD_RECOVERED, false)) {
+            // Rebuilding the chord spinner after an instrument switch fired its own selection
+            // callback and wrote option 0 (1 个键) over the saved value. Undo that once, then a
+            // deliberate choice of 1 is respected from here on.
+            SharedPreferences.Editor e = p.edit().putBoolean(K_CHORD_RECOVERED, true);
+            if (p.getInt(K_CHORD, DEFAULT_CHORD) == 1) e.putInt(K_CHORD, DEFAULT_CHORD);
+            e.apply();
+        }
+        return Math.min(p.getInt(K_CHORD, DEFAULT_CHORD), PadMapper.spec().maxChord);
+    }
+
+    /** Chord limits offered by the active instrument's rules. */
+    public static int[] maxChordOptions() {
+        int max = PadMapper.spec().maxChord;
+        int[] fixed = {1, 2, 3, 4, 5, 6};
+        if (max <= 6) {
+            int[] out = new int[max];
+            for (int i = 0; i < max; i++) out[i] = i + 1;
+            return out;
+        }
+        int[] out = new int[fixed.length + 1];
+        System.arraycopy(fixed, 0, out, 0, fixed.length);
+        out[fixed.length] = max;
+        return out;
     }
 
     public static void setChordLimit(Context c, int v) {
-        sp(c).edit().putInt(K_CHORD, v).apply();
+        sp(c).edit().putInt(K_CHORD, v).putBoolean(K_CHORD_RECOVERED, true).apply();
+    }
+
+    // ---------------------------------------------------------------- instrument
+
+    /** Active instrument template; applying it also switches {@link PadMapper}. */
+    public static int getInstrumentId(Context c) {
+        return sp(c).getInt(K_INSTRUMENT, Instruments.HAND_PAN_9);
+    }
+
+    public static void setInstrumentId(Context c, int id) {
+        sp(c).edit().putInt(K_INSTRUMENT, id).apply();
+        PadMapper.setInstrument(id);
+        migrateCalibration(c);
+    }
+
+    /** Restores the saved template into the pure mapper; call from Activity/Service entry points. */
+    public static void restoreInstrument(Context c) {
+        PadMapper.setInstrument(getInstrumentId(c));
+        migrateCalibration(c);
+    }
+
+    // ---------------------------------------------------------------- accessibility persistence
+
+    /**
+     * Remembers that the user wants the accessibility service kept on.
+     *
+     * <p>ROMs kill accessibility services when a process is reclaimed. A sticky preference lets the
+     * app notice a missing service instead of silently acting as though the feature was never set.
+     */
+    public static void setAccessibilityWanted(Context c, boolean wanted) {
+        sp(c).edit().putBoolean(K_A11Y_PREF, wanted).apply();
+    }
+
+    public static boolean accessibilityWanted(Context c) {
+        return sp(c).getBoolean(K_A11Y_PREF, false);
+    }
+
+    public static void markAccessibilitySeen(Context c) {
+        sp(c).edit().putLong(K_A11Y_SEEN, System.currentTimeMillis()).apply();
+    }
+
+    public static long accessibilityLastSeen(Context c) {
+        return sp(c).getLong(K_A11Y_SEEN, 0L);
     }
 }

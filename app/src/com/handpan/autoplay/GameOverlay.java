@@ -114,6 +114,7 @@ public final class GameOverlay {
     private static View sGuideRoot;
     private static BoardView sBoard;
     private static View sControlRoot;
+    private static TextView sBoardStateView;
     private static TextView sStatus;
     private static View sLaneRoot;
     private static LaneView sLane;
@@ -294,6 +295,17 @@ public final class GameOverlay {
         params.x = Ui.dp(ctx, 10);
         params.y = Ui.dp(ctx, 36);
 
+        // Template must be visible while practising: 9 vs 15 pads changes what each touch means.
+        if (modeIsPractice()) {
+            sBoardStateView = new TextView(ctx);
+            sBoardStateView.setTextColor(0xFFE0E0E0);
+            sBoardStateView.setTextSize(11f);
+            sBoardStateView.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 2),
+                    Ui.dp(ctx, 10), Ui.dp(ctx, 2));
+            sBoardStateView.setText("模板 " + AppPrefs.slotCount() + " 键");
+            bar.addView(sBoardStateView);
+        }
+
         sControlRoot = bar;
         try {
             sWm.addView(bar, params);
@@ -379,6 +391,7 @@ public final class GameOverlay {
         sBoard = null;
         sLane = null;
         sStatus = null;
+        sBoardStateView = null;
         sGuideParams = null;
         CLOCK.stop();
     }
@@ -510,8 +523,8 @@ public final class GameOverlay {
     }
 
     private static float[][] pads(Context ctx) {
-        float[][] pads = new float[AppPrefs.SLOTS][];
-        for (int slot = 0; slot < AppPrefs.SLOTS; slot++) pads[slot] = AppPrefs.getPad(ctx, slot);
+        float[][] pads = new float[AppPrefs.slotCount()][];
+        for (int slot = 0; slot < AppPrefs.slotCount(); slot++) pads[slot] = AppPrefs.getPad(ctx, slot);
         return pads;
     }
 
@@ -531,8 +544,8 @@ public final class GameOverlay {
         private List<PracticeSession.Group> groups = new ArrayList<PracticeSession.Group>();
         private long nowMs;
 
-        private final int[] flashColor = new int[AppPrefs.SLOTS];
-        private final long[] flashUntil = new long[AppPrefs.SLOTS];
+        private final int[] flashColor = new int[AppPrefs.slotCount()];
+        private final long[] flashUntil = new long[AppPrefs.slotCount()];
 
         BoardView(Context ctx) {
             super(ctx);
@@ -562,7 +575,7 @@ public final class GameOverlay {
         }
 
         void flash(int slot, boolean hit) {
-            if (slot < 0 || slot >= AppPrefs.SLOTS) return;
+            if (slot < 0 || slot >= AppPrefs.slotCount()) return;
             flashColor[slot] = hit ? 0xFF66BB6A : 0xFFEF5350;
             flashUntil[slot] = System.currentTimeMillis() + 200L;
             invalidate();

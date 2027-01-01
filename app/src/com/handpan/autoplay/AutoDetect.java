@@ -18,11 +18,12 @@ public final class AutoDetect {
     /** @return true when detection produced something and the settings were updated. */
     public static boolean apply(Context c, List<RawNote> notes) {
         if (notes == null || notes.isEmpty()) return false;
+        Instruments.Spec spec = PadMapper.spec();
 
         // A handpan tab is not something to guess a key for: every note already names a pad, and the
         // reference tuning is what makes that reading exact. See PadMapper.looksLikeTablature.
-        if (PadMapper.looksLikeTablature(notes)) {
-            AppPrefs.setKey(c, KeyDetector.KEYS[PadMapper.TAB_ROOT_PC]);
+        if (spec.detectTablature && PadMapper.looksLikeTablature(notes)) {
+            AppPrefs.setKey(c, KeyDetector.KEYS[spec.tabRootPc]);
             int tabBpm = TempoEstimator.estimate(SongLoader.monophonic(notes));
             if (tabBpm > 0) AppPrefs.setBpm(c, tabBpm);
             return true;
@@ -32,7 +33,10 @@ public final class AutoDetect {
         // key, and a melody-only list often fits two major keys at once (see
         // KeyDetector.bestKeyIndexForSong). Tempo stays on the melody line, where the note onsets
         // are the tune's rhythm rather than the accompaniment's.
-        AppPrefs.setKey(c, KeyDetector.bestKeyNameForSong(notes));
+        // A fixed-pitch instrument has no key to detect; its rule table supplies the key instead.
+        AppPrefs.setKey(c, spec.detectKey
+                ? KeyDetector.bestKeyNameForSong(notes)
+                : KeyDetector.KEYS[spec.fixedRootPc]);
         int bpm = TempoEstimator.estimate(SongLoader.monophonic(notes));
         if (bpm > 0) AppPrefs.setBpm(c, bpm);
         return true;

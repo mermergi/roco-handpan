@@ -48,7 +48,7 @@ public final class PracticeSession {
         }
         this.judged = new boolean[this.times.length];
         for (int i = 0; i < this.judged.length; i++) {
-            if (this.times[i] < 0 || this.slots[i] < 0 || this.slots[i] >= PadMapper.SLOTS) {
+            if (this.times[i] < 0 || this.slots[i] < 0 || this.slots[i] >= PadMapper.slotCount()) {
                 this.judged[i] = true; // ignore malformed entries rather than scoring them
             }
         }

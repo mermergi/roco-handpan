@@ -76,6 +76,6 @@
             android:layout_marginTop="16dp"
             android:textSize="12sp"
             android:textColor="#666666"
-            android:text="调性、BPM、速度、和弦上限等演奏参数在首页【当前曲目】下面调整。" />
+            android:text="乐器模板、调性、BPM、速度、和弦上限等参数在首页【当前曲目】下面调整。" />
     </LinearLayout>
 </ScrollView>

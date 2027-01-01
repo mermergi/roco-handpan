@@ -20,11 +20,18 @@ public final class Playback {
         public final float[] xs;
         public final float[] ys;
         public final long atMs;
+        /** Hold duration per stroke, parallel to {@link #xs}; null = ordinary clicks. */
+        public final long[] holdMs;
 
         public Tap(float[] xs, float[] ys, long atMs) {
+            this(xs, ys, atMs, null);
+        }
+
+        public Tap(float[] xs, float[] ys, long atMs, long[] holdMs) {
             this.xs = xs;
             this.ys = ys;
             this.atMs = atMs;
+            this.holdMs = holdMs;
         }
 
         public int voices() {
@@ -50,8 +57,8 @@ public final class Playback {
      * Minimum spacing between two dispatches to the system, in milliseconds.
      *
      * <p>{@code dispatchGesture} cancels whatever gesture is already running, so firing the next tap
-     * while the previous 24 ms one is still in flight throws that note away. The gap has to be longer
-     * than one tap.
+     * while the previous one (a click or a hold) is still in flight throws that note away.
+     * {@link TapPlanner} clips every hold to leave this much room before the next hit.
      */
     private static final long MIN_DISPATCH_GAP_MS = 40L;
 
@@ -76,6 +83,22 @@ public final class Playback {
     private static long sLastDispatchAt;
     private static int sAttempts;
 
+    /** Waiting for the accessibility binder to come back; the schedule holds its place. */
+    private static boolean sWaitingForService;
+    private static int sServiceWaitAttempts;
+    private static final long SERVICE_RETRY_MS = 250L;
+    private static final int SERVICE_WAIT_LIMIT = 40; // 10 seconds
+    private static final HandpanAccessibilityService.Listener SERVICE_LISTENER =
+            new HandpanAccessibilityService.Listener() {
+                @Override
+                public void onServiceStateChanged(boolean ready) {
+                    if (ready && sWaitingForService) {
+                        HANDLER.removeCallbacks(TICK);
+                        HANDLER.post(TICK);
+                    }
+                }
+            };
+
     /** Elapsed-time bookkeeping, including pauses. Pure logic so it can be unit tested. */
     private static final ScheduleClock CLOCK = new ScheduleClock();
 
@@ -95,6 +118,8 @@ public final class Playback {
         if (!CLOCK.isRunning() || CLOCK.isPaused()) return;
         CLOCK.pause(SystemClock.uptimeMillis());
         HANDLER.removeCallbacks(TICK);
+        HandpanAccessibilityService service = HandpanAccessibilityService.get();
+        if (service != null) service.cancelHold();
     }
 
     public static synchronized void resume() {
@@ -119,8 +144,21 @@ public final class Playback {
 
             HandpanAccessibilityService service = HandpanAccessibilityService.get();
             if (service == null) {
+                // Android can unbind an accessibility service when the process is reclaimed. That is
+                // not a reason to abandon a run that is already on schedule: hold position and wait
+                // for the binder, rather than returning to the game with a silent, "finished" run.
+                sWaitingForService = true;
+                if (sServiceWaitAttempts < SERVICE_WAIT_LIMIT) {
+                    sServiceWaitAttempts++;
+                    HANDLER.postDelayed(this, SERVICE_RETRY_MS);
+                    return;
+                }
                 finish(false);
                 return;
+            }
+            if (sWaitingForService) {
+                sWaitingForService = false;
+                sServiceWaitAttempts = 0;
             }
 
             long elapsed = CLOCK.elapsed(SystemClock.uptimeMillis());
@@ -131,7 +169,7 @@ public final class Playback {
                 if (SystemClock.uptimeMillis() - sLastDispatchAt < MIN_DISPATCH_GAP_MS) break;
 
                 Tap tap = sTaps.get(sIndex);
-                if (service.tapAll(tap.xs, tap.ys)) {
+                if (service.tapAll(tap.xs, tap.ys, tap.holdMs)) {
                     sLastDispatchAt = SystemClock.uptimeMillis();
                     sAttempts = 0;
                     sIndex++;
@@ -163,8 +201,11 @@ public final class Playback {
         sIndex = 0;
         sAttempts = 0;
         sDropped = 0;
+        sWaitingForService = false;
+        sServiceWaitAttempts = 0;
         sLastDispatchAt = 0L;
         sListener = listener;
+        HandpanAccessibilityService.addListener(SERVICE_LISTENER);
         CLOCK.start(SystemClock.uptimeMillis());
         if (sListener != null) sListener.onProgress(0, taps.size());
         HANDLER.postDelayed(TICK, TICK_MS);
@@ -182,12 +223,16 @@ public final class Playback {
     }
 
     public static synchronized void stop() {
-        if (CLOCK.isRunning()) finish(false);
+        if (!CLOCK.isRunning()) return;
+        HandpanAccessibilityService service = HandpanAccessibilityService.get();
+        if (service != null) service.cancelHold();
+        finish(false);
     }
 
     private static void finish(boolean completed) {
         CLOCK.reset();
         HANDLER.removeCallbacks(TICK);
+        HandpanAccessibilityService.removeListener(SERVICE_LISTENER);
         Listener l = sListener;
         sListener = null;
         if (l != null) l.onFinish(completed);

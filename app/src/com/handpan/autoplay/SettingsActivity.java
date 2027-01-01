@@ -5,6 +5,9 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -22,6 +25,7 @@ import java.util.List;
 public class SettingsActivity extends Activity {
 
     private TextView tvPerms;
+    private Spinner spInstrument;
 
     /** Progress of the wait for the accessibility service to bind. */
     private int serviceWait;
@@ -32,13 +36,24 @@ public class SettingsActivity extends Activity {
     private static final android.os.Handler PERM =
             new android.os.Handler(android.os.Looper.getMainLooper());
 
+    private final HandpanAccessibilityService.Listener serviceListener =
+            new HandpanAccessibilityService.Listener() {
+                @Override
+                public void onServiceStateChanged(boolean ready) {
+                    if (tvPerms != null) refreshPermissions();
+                }
+            };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppPrefs.restoreInstrument(this);
         setContentView(R.layout.activity_settings);
         setTitle("设置");
 
         tvPerms = (TextView) findViewById(R.id.tv_perms);
+        setupInstrument();
+        HandpanAccessibilityService.addListener(serviceListener);
 
         // The action bar shows no up arrow here (these screens are launched from the play screen
         // rather than declared as its children), so the page carries its own way back.
@@ -59,6 +74,7 @@ public class SettingsActivity extends Activity {
             @Override
             public void onClick(View v) {
                 try {
+                    AppPrefs.setAccessibilityWanted(SettingsActivity.this, true);
                     startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                 } catch (RuntimeException e) {
                     toast("打不开无障碍设置，请手动到 设置 → 无障碍");
@@ -82,16 +98,63 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (spInstrument != null) {
+            int pos = AppPrefs.getInstrumentId(this) == Instruments.HAND_PAN_15 ? 1 : 0;
+            if (spInstrument.getSelectedItemPosition() != pos) spInstrument.setSelection(pos);
+        }
         refreshPermissions();
+    }
+
+    @Override
+    protected void onDestroy() {
+        HandpanAccessibilityService.removeListener(serviceListener);
+        super.onDestroy();
+    }
+
+    /** Instrument template can be switched here too, so calibration and mode stay on one page. */
+    private void setupInstrument() {
+        TextView label = new TextView(this);
+        label.setText("乐器模板（键位坐标通用，切换后无需重新校准）");
+        label.setTextSize(13f);
+        android.view.ViewGroup parent = (android.view.ViewGroup) tvPerms.getParent();
+        parent.addView(label, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+        spInstrument = new Spinner(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, Instruments.names());
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spInstrument.setAdapter(adapter);
+        parent.addView(spInstrument, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+        spInstrument.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> adapterView, View view, int position, long id) {
+                int wanted = position == 1 ? Instruments.HAND_PAN_15 : Instruments.HAND_PAN_9;
+                if (wanted != AppPrefs.getInstrumentId(SettingsActivity.this)) {
+                    AppPrefs.setInstrumentId(SettingsActivity.this, wanted);
+                    toast("乐器模板已切换，已校准的键位依然有效。分组绑定在曲目库 ✎ 组设置里改。");
+                    refreshPermissions();
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> adapterView) {
+            }
+        });
+        spInstrument.setSelection(AppPrefs.getInstrumentId(this) == Instruments.HAND_PAN_15 ? 1 : 0);
     }
 
     private void refreshPermissions() {
         boolean overlay = OverlayController.canDraw(this);
         boolean access = HandpanAccessibilityService.isReady();
+        boolean enabled = HandpanAccessibilityService.isEnabled(this);
         int calibrated = AppPrefs.calibratedCount(this);
         tvPerms.setText("悬浮窗 " + (overlay ? "✓" : "✗")
-                + "　无障碍 " + (access ? "✓" : "✗")
-                + "　已校准 " + calibrated + "/" + AppPrefs.SLOTS + " 键");
+                + "　无障碍 " + (access ? "✓" : (enabled ? "待连接" : "✗"))
+                + "　已校准 " + calibrated + "/" + AppPrefs.slotCount() + " 键"
+                + "　乐器 " + AppPrefs.instrumentName(this));
     }
 
     private void calibrate() {
@@ -100,13 +163,14 @@ public class SettingsActivity extends Activity {
             OverlayController.requestPermission(this);
             return;
         }
-        AppPrefs.clearCalibration(this);
         Toast.makeText(getApplicationContext(),
-                "请切到游戏，按提示依次点 9 个琴键的正中心", Toast.LENGTH_LONG).show();
+                "请切到游戏，按提示依次点 " + AppPrefs.slotCount() + " 个琴键的正中心",
+                Toast.LENGTH_LONG).show();
         OverlayController.startCalibration(this, new OverlayController.CalibrationCallback() {
             @Override
             public void onFinished(boolean completed) {
-                toast(completed ? "校准完成：9 个琴键坐标已保存" : "校准已取消");
+                toast(completed ? "校准完成：" + AppPrefs.slotCount() + " 个琴键坐标已保存"
+                        : "校准已取消");
                 refreshPermissions();
             }
         });
@@ -153,7 +217,7 @@ public class SettingsActivity extends Activity {
         serviceWait = 0;
         if (enabled) {
             tvPerms.setText("无障碍服务开着，但系统一直没把它连上。\n"
-                    + "到系统设置的无障碍里把它【关掉再打开】一次，回来再点【试弹九个键】。");
+                    + "到系统设置的无障碍里把它【关掉再打开】一次，回来再点【试弹一遍】。");
             toast("无障碍没连上：去系统设置里关掉再打开一次。");
         } else {
             toast("无障碍服务未开启，无法试弹。先点上面的【开启无障碍服务】。");
@@ -162,7 +226,7 @@ public class SettingsActivity extends Activity {
 
     private void runTestPads() {
         List<Playback.Tap> taps = new ArrayList<Playback.Tap>();
-        for (int slot = 0; slot < AppPrefs.SLOTS; slot++) {
+        for (int slot = 0; slot < AppPrefs.slotCount(); slot++) {
             float[] p = AppPrefs.getPad(this, slot);
             if (p != null) {
                 taps.add(new Playback.Tap(new float[]{p[0]}, new float[]{p[1]},
@@ -177,7 +241,8 @@ public class SettingsActivity extends Activity {
             }
         });
         Toast.makeText(getApplicationContext(),
-                "试弹中：依次点按 9 个琴键，请切到游戏看哪个键没亮", Toast.LENGTH_LONG).show();
+                "试弹中：依次点按 " + AppPrefs.slotCount() + " 个琴键，请切到游戏看哪个键没亮",
+                Toast.LENGTH_LONG).show();
         Playback.start(taps, new Playback.Listener() {
             @Override
             public void onProgress(int done, int total) {

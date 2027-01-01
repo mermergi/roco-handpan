@@ -1,6 +1,7 @@
 package com.handpan.autoplay;
 
 import java.util.List;
+import java.util.ArrayList;
 
 /**
  * Works out which song comes next when stepping through the library.
@@ -48,5 +49,63 @@ public final class PlaylistNavigator {
         int pick = Math.floorMod(randomInt, size);
         if (pick == index) pick = (pick + 1) % size;
         return pick;
+    }
+
+    /**
+     * Positions of the songs belonging to the active group, in library order.
+     *
+     * <p>Pure so the "loop inside the group" boundary is testable without a Context: the caller
+     * passes each entry's group name, and {@code "*"} means the whole library. An empty string is
+     * the 未分组 bucket, not "all songs".
+     *
+     * @return indices into {@code groups}; empty when no song belongs to the active group
+     */
+    public static int[] indicesInGroup(List<String> groups, String active) {
+        List<Integer> picked = new ArrayList<Integer>();
+        if (groups == null) return new int[0];
+        boolean all = active == null || "*".equals(active);
+        String wanted = active == null ? "" : active;
+        for (int i = 0; i < groups.size(); i++) {
+            String g = groups.get(i) == null ? "" : groups.get(i);
+            if (all || wanted.equals(g)) picked.add(i);
+        }
+        int[] out = new int[picked.size()];
+        for (int i = 0; i < out.length; i++) out[i] = picked.get(i);
+        return out;
+    }
+
+    /**
+     * Reindexes a group's songs to their saved play order, so display, 组内循环, 组内随机 and the
+     * floating bar all read the same sequence.
+     *
+     * <p>URIs named in {@code order} come first in that order; stale or duplicate order entries are
+     * ignored, and songs not mentioned yet (new imports) follow in their original import order.
+     *
+     * @param uris URI of each entry, in library order
+     * @param order saved URI order; null or empty means keep library order
+     * @return a permutation of {@code 0..uris.size()-1}
+     */
+    public static int[] applyOrder(List<String> uris, List<String> order) {
+        int n = uris == null ? 0 : uris.size();
+        int[] out = new int[n];
+        boolean[] used = new boolean[n];
+        int k = 0;
+        if (order != null) {
+            for (int o = 0; o < order.size(); o++) {
+                String want = order.get(o);
+                if (want == null) continue;
+                for (int i = 0; i < n; i++) {
+                    if (!used[i] && want.equals(uris.get(i))) {
+                        out[k++] = i;
+                        used[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (!used[i]) out[k++] = i;
+        }
+        return out;
     }
 }

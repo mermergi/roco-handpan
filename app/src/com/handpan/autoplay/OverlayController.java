@@ -98,24 +98,33 @@ public final class OverlayController {
 
     /**
      * Shows the calibration overlay. Caller must have overlay permission.
-     * The user taps the eight pads in order 1..7 then 0.
+     * The user taps every pad of the active template in the on-screen order shown by the hint.
+     *
+     * <p>The hint is a small bottom-left card on purpose: a full-width top banner used to cover the
+     * game's own top-row buttons (needed to bring up 天钿变声器), and the whole screen is left
+     * undimmed so the pads stay visible while calibrating. The capture window still covers the whole
+     * screen: top-row pads must remain calibratable, so only the hint moved - never the touch area.
      */
     public static void startCalibration(final Activity activity, final CalibrationCallback callback) {
         cancelCalibration();
         final Context ctx = activity.getApplicationContext();
+        AppPrefs.restoreInstrument(ctx);
 
         final FrameLayout root = new FrameLayout(ctx);
-        root.setBackgroundColor(0x55000000);
+        root.setBackgroundColor(0x00000000);
 
         final TextView title = new TextView(ctx);
         title.setTextColor(Color.WHITE);
         title.setBackgroundColor(0xCC101820);
-        title.setTextSize(18f);
-        title.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 14));
+        title.setTextSize(14f);
+        title.setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 12), dp(ctx, 9));
         FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        tp.gravity = Gravity.TOP;
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        tp.gravity = Gravity.BOTTOM | Gravity.START;
+        // Reserve the right corner for 取消; never let the hint grow back over the top strip.
+        tp.setMargins(dp(ctx, 16), 0, dp(ctx, 100), dp(ctx, 20));
         root.addView(title, tp);
+        consumeTouches(title);
 
         final TextView cancel = new TextView(ctx);
         cancel.setText("取消");
@@ -126,8 +135,9 @@ public final class OverlayController {
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         cp.gravity = Gravity.BOTTOM | Gravity.END;
-        cp.setMargins(0, 0, dp(ctx, 20), dp(ctx, 24));
+        cp.setMargins(0, 0, dp(ctx, 16), dp(ctx, 20));
         root.addView(cancel, cp);
+        consumeTouches(cancel);
 
         sSlot = 0;
         updateCalibrationTitle(title, 0);
@@ -146,10 +156,10 @@ public final class OverlayController {
                 if (event.getActionMasked() != MotionEvent.ACTION_UP) return true;
                 float x = event.getRawX();
                 float y = event.getRawY();
-                if (sSlot >= AppPrefs.SLOTS) return true;
+                if (sSlot >= AppPrefs.slotCount()) return true;
                 AppPrefs.setPad(ctx, sSlot, x, y);
                 sSlot++;
-                if (sSlot >= AppPrefs.SLOTS) {
+                if (sSlot >= AppPrefs.slotCount()) {
                     AppPrefs.setCalibrationDisplay(ctx,
                             activity.getResources().getDisplayMetrics().widthPixels,
                             activity.getResources().getDisplayMetrics().heightPixels);
@@ -173,9 +183,14 @@ public final class OverlayController {
 
     private static void updateCalibrationTitle(TextView title, int slot) {
         String digit = AppPrefs.digitOf(slot);
-        title.setText("校准 " + (slot + 1) + "/" + AppPrefs.SLOTS
-                + "：请点按琴键【" + digit + "】的正中心\n"
-                + "（可切到游戏界面再点，点完自动退出；右下角可取消）");
+        title.setText("校准 " + (slot + 1) + "/" + AppPrefs.slotCount()
+                + "：点【" + digit + "】正中心\n"
+                + "（点完自动退出 · 右下角取消）");
+    }
+
+    /** A tap on a control is not a pad coordinate; the root listener must not record it. */
+    private static void consumeTouches(View v) {
+        v.setClickable(true);
     }
 
     public static void cancelCalibration() {

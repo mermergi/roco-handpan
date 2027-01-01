@@ -15,7 +15,7 @@ OUT="$ROOT/build/tests"
 WORK="$ROOT/build/testsrc"
 
 # Modules with no Android imports.
-PURE="RawNote ScaleMapper MidiParser PitchDetector PadMapper KeyDetector TapPlanner \
+PURE="RawNote ScaleMapper JianpuParser MidiParser PitchDetector Instruments PadMapper KeyDetector TapPlanner \
 TempoEstimator SnapshotCodec ScheduleClock PlaylistNavigator \
 RecordingCodec PracticeSession PadHitTester PadGeometry SpeedClock LaneLayout ScoreLink \
 PolyPitchDetector "

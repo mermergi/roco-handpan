@@ -16,17 +16,19 @@ import java.util.List;
  *   <li>a dot after the digit is ignored (dotted / octave markers are not modelled)</li>
  * </ul>
  *
- * <p>Because the target instrument is a single-octave major-scale instrument, octave dots carry no
- * information we can use: all degrees map into one octave around C4.
+ * <p>Octave marks are an instrument rule: on a single-register instrument they carry no usable
+ * information, on a multi-octave one they move the pitch. {@link Instruments.Spec} decides.
  */
 public final class JianpuParser {
 
     private JianpuParser() {}
 
-    /** Base octave used for the numeric degrees: C4 = 60 for degree 1 in C. */
-    private static final int BASE_MIDI = 60;
-
     public static List<RawNote> parse(String text, int bpm) {
+        return parse(text, bpm, Instruments.forId(Instruments.HAND_PAN_9));
+    }
+
+    /** Parses using the active instrument's notation rules. */
+    public static List<RawNote> parse(String text, int bpm, Instruments.Spec spec) {
         List<RawNote> out = new ArrayList<RawNote>();
         if (text == null) return out;
         double beatMs = 60000.0 / Math.max(20, bpm);
@@ -83,7 +85,8 @@ public final class JianpuParser {
                     continue;
                 }
 
-                int midi = ScaleMapper.midiForDegree(digit, 0, BASE_MIDI);
+                int midi = ScaleMapper.midiForDegree(digit, 0,
+                        spec.jianpuBaseMidi + 12 * octaveShift(tok, spec));
                 if (midi > 0) {
                     out.add(new RawNote(midi, cursor, durMs));
                 }
@@ -91,5 +94,19 @@ public final class JianpuParser {
             }
         }
         return out;
+    }
+
+    /**
+     * Framework hook for octave marks. {@code '} raises an octave, {@code ,} lowers one; the exact
+     * notation the 15-key instrument uses is still pending, so this is the one place to replace.
+     */
+    private static int octaveShift(String tok, Instruments.Spec spec) {
+        if (!spec.jianpuOctaveMarks) return 0;
+        int shift = 0;
+        for (int i = 0; i < tok.length(); i++) {
+            if (tok.charAt(i) == '\'') shift++;
+            else if (tok.charAt(i) == ',') shift--;
+        }
+        return shift;
     }
 }

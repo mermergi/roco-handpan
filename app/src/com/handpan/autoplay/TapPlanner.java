@@ -29,19 +29,50 @@ public final class TapPlanner {
     /** Delay before the first hit, giving the user time to switch to the game. */
     public static final long LEAD_IN_MS = 600L;
 
+    /** Duration of a plain click. */
+    public static final long TAP_MS = 24L;
+
+    /** A note at least this long earns a hold: a continuous 啊 instead of a click. */
+    public static final long LONG_PRESS_MIN_MS = 180L;
+
+    /** Upper bound on one hold, comfortably inside the platform's maximum gesture duration. */
+    public static final long MAX_HOLD_MS = 4000L;
+
+    /** Gap left after a hold so the next gesture does not cancel it. */
+    private static final long HOLD_TAIL_MS = 40L;
+
     /** One scheduled hit: one or more pads pressed at the same instant. */
     public static final class Hit {
         /** Pad slots, in priority order (melody first). Never empty. */
         public final int[] slots;
         public final long atMs;
+        /** Hold duration of each stroke, parallel to {@link #slots}; all strokes start together. */
+        public final long[] holdMs;
 
         public Hit(int[] slots, long atMs) {
+            this(slots, atMs, null);
+        }
+
+        public Hit(int[] slots, long atMs, long[] holdMs) {
             this.slots = slots;
             this.atMs = atMs;
+            this.holdMs = new long[slots.length];
+            for (int i = 0; i < slots.length; i++) {
+                long h = holdMs != null && i < holdMs.length ? holdMs[i] : TAP_MS;
+                this.holdMs[i] = h > 0 ? h : TAP_MS;
+            }
         }
 
         public int voices() {
             return slots.length;
+        }
+
+        /** True when at least one pad is held rather than clicked. */
+        public boolean hasHold() {
+            for (int i = 0; i < holdMs.length; i++) {
+                if (holdMs[i] > TAP_MS) return true;
+            }
+            return false;
         }
     }
 
@@ -58,7 +89,7 @@ public final class TapPlanner {
         List<Hit> out = new ArrayList<Hit>();
         if (notes == null || notes.isEmpty()) return out;
         float tempo = speed <= 0f ? 1.0f : speed;
-        int cap = maxChord < 1 ? 1 : maxChord;
+        int cap = Math.min(maxChord < 1 ? 1 : maxChord, PadMapper.spec().maxChord);
 
         List<RawNote> sorted = new ArrayList<RawNote>(notes);
         Collections.sort(sorted, new Comparator<RawNote>() {
@@ -85,15 +116,15 @@ public final class TapPlanner {
             }
             if (group.isEmpty()) continue;
 
-            int[] slots = pickSlots(group, rootPc, tonicMidi, octaveAware, cap);
-            if (slots.length == 0) continue;
-
             long at = LEAD_IN_MS + Math.round(onset / tempo);
             if (hasLast && at - lastAt < MIN_GAP_MS) continue;
-            out.add(new Hit(slots, at));
+            Hit hit = buildHit(group, at, rootPc, tonicMidi, octaveAware, cap, tempo);
+            if (hit.slots.length == 0) continue;
+            out.add(hit);
             hasLast = true;
             lastAt = at;
         }
+        applyHoldLimits(out);
         return out;
     }
 
@@ -103,9 +134,12 @@ public final class TapPlanner {
      * <p>Order of preference: the highest note (the melody carries the tune), then the lowest (bass
      * supplies the root), then the remaining voices from the top down. Duplicates are folded, since
      * two notes an octave apart still share a single pad on this instrument.
+     *
+     * <p>Each chosen pad keeps the duration of the note that picked it, so one gesture can hold some
+     * pads longer than others - a genuine simultaneous multi-key long press.
      */
-    private static int[] pickSlots(List<RawNote> group, int rootPc, int tonicMidi,
-                                   boolean octaveAware, int cap) {
+    private static Hit buildHit(List<RawNote> group, long at, int rootPc, int tonicMidi,
+                                boolean octaveAware, int cap, float tempo) {
         List<RawNote> byPitch = new ArrayList<RawNote>(group);
         Collections.sort(byPitch, new Comparator<RawNote>() {
             @Override
@@ -116,24 +150,55 @@ public final class TapPlanner {
         });
 
         List<Integer> chosen = new ArrayList<Integer>();
-        addSlot(chosen, byPitch.get(0), rootPc, tonicMidi, octaveAware, cap);
+        List<Long> holds = new ArrayList<Long>();
+        addSlot(chosen, holds, byPitch.get(0), rootPc, tonicMidi, octaveAware, cap, tempo);
         if (byPitch.size() > 1) {
-            addSlot(chosen, byPitch.get(byPitch.size() - 1), rootPc, tonicMidi, octaveAware, cap);
+            addSlot(chosen, holds, byPitch.get(byPitch.size() - 1),
+                    rootPc, tonicMidi, octaveAware, cap, tempo);
         }
         for (int i = 0; i < byPitch.size() && chosen.size() < cap; i++) {
-            addSlot(chosen, byPitch.get(i), rootPc, tonicMidi, octaveAware, cap);
+            addSlot(chosen, holds, byPitch.get(i), rootPc, tonicMidi, octaveAware, cap, tempo);
         }
 
         int[] slots = new int[chosen.size()];
-        for (int i = 0; i < slots.length; i++) slots[i] = chosen.get(i);
-        return slots;
+        long[] durations = new long[chosen.size()];
+        for (int i = 0; i < slots.length; i++) {
+            slots[i] = chosen.get(i);
+            durations[i] = holds.get(i);
+        }
+        return new Hit(slots, at, durations);
     }
 
-    private static void addSlot(List<Integer> chosen, RawNote note, int rootPc, int tonicMidi,
-                                boolean octaveAware, int cap) {
+    private static void addSlot(List<Integer> chosen, List<Long> holds, RawNote note,
+                                int rootPc, int tonicMidi, boolean octaveAware, int cap,
+                                float tempo) {
         if (chosen.size() >= cap) return;
         int slot = PadMapper.slotFor(note.midi, rootPc, tonicMidi, octaveAware);
         if (slot < 0) return;
-        if (!chosen.contains(slot)) chosen.add(slot);
+        if (chosen.contains(slot)) return;
+        chosen.add(slot);
+        holds.add(Math.max(1L, Math.round(note.durMs / tempo)));
+    }
+
+    /**
+     * Converts desired note durations into safe hold durations.
+     *
+     * <p>{@code dispatchGesture} cancels the gesture already in flight, so a hold may never reach
+     * into the next hit: it is clipped to the gap (minus a tail), to {@link #MAX_HOLD_MS}, and
+     * short notes stay plain clicks. Everything inside one hit still starts at the same instant.
+     */
+    private static void applyHoldLimits(List<Hit> hits) {
+        for (int i = 0; i < hits.size(); i++) {
+            Hit hit = hits.get(i);
+            long window = i + 1 < hits.size()
+                    ? hits.get(i + 1).atMs - hit.atMs - HOLD_TAIL_MS
+                    : MAX_HOLD_MS;
+            long cap = Math.min(window, MAX_HOLD_MS);
+            for (int s = 0; s < hit.holdMs.length; s++) {
+                long want = hit.holdMs[s];
+                hit.holdMs[s] = want >= LONG_PRESS_MIN_MS && cap >= LONG_PRESS_MIN_MS
+                        ? Math.min(want, cap) : TAP_MS;
+            }
+        }
     }
 }

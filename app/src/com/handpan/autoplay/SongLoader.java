@@ -66,7 +66,7 @@ public final class SongLoader {
         if (lower.endsWith(".txt") || lower.endsWith(".jp") || lower.endsWith(".jianpu")) {
             byte[] data = AudioDecoder.readAll(ctx, uri, 2 * 1024 * 1024);
             String text = new String(data, "UTF-8");
-            List<RawNote> notes = JianpuParser.parse(text, AppPrefs.getBpm(ctx));
+            List<RawNote> notes = JianpuParser.parse(text, AppPrefs.getBpm(ctx), PadMapper.spec());
             return new Song("简谱", name, notes, lengthOf(notes),
                     "读入 " + text.length() + " 字符简谱");
         }

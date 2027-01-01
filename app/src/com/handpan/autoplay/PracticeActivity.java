@@ -45,8 +45,18 @@ public class PracticeActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        AppPrefs.restoreInstrument(this);
         setContentView(R.layout.activity_practice);
         setTitle("练习 / 录制");
+
+        if (findViewById(R.id.btn_back) != null) {
+            findViewById(R.id.btn_back).setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    finish();
+                }
+            });
+        }
 
         tvStatus = (TextView) findViewById(R.id.tv_status);
         tvHelp = (TextView) findViewById(R.id.tv_help);
@@ -127,7 +137,7 @@ public class PracticeActivity extends Activity {
                 + "· 勾上：能判分。你的每一下由悬浮层转发给游戏（声音会晚几十毫秒），\n"
                 + "  转发的一瞬间悬浮层要让开，那一瞬间的按键记不到。\n"
                 + "· 不勾：只画提示，游戏收到的触摸和你没装 APP 时完全一样，但不算分。\n\n"
-                + "两种都要先在【设置】里校准 9 个琴键；勾选时还要开无障碍服务。");
+                + "两种都要先在【设置】里校准琴键；勾选时还要开无障碍服务。");
     }
 
     /**
@@ -248,7 +258,7 @@ public class PracticeActivity extends Activity {
             return;
         }
         if (!AppPrefs.hasCalibration(this)) {
-            status("琴键还没校准完整（" + AppPrefs.calibratedCount(this) + "/" + AppPrefs.SLOTS
+            status("琴键还没校准完整（" + AppPrefs.calibratedCount(this) + "/" + AppPrefs.slotCount()
                     + "）。到【设置】里点【校准琴键】。");
             return;
         }

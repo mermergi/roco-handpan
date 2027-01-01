@@ -3,7 +3,8 @@ package com.handpan.autoplay;
 import java.util.List;
 
 /**
- * The instrument's fixed nine-pad layout, and the mapping from a parsed pitch onto a pad.
+ * The active instrument's pad layout, and the mapping from a parsed pitch onto a pad. 手碟 uses the
+ * nine-pad layout below; 天钿变声器 is a fixed-pitch 3x5 board whose tuning lives in Instruments.
  *
  * <p>Layout confirmed against the in-game instrument:
  * <pre>
@@ -26,11 +27,23 @@ import java.util.List;
  */
 public final class PadMapper {
 
-    /** Number of pads to calibrate. */
+    /** Default pad count; the active template can expose more pads. */
     public static final int SLOTS = 9;
 
+    /** Template currently in use. Updated by {@link #setInstrument}; static because the mapper is pure Java. */
+    private static int sInstrumentId = Instruments.HAND_PAN_9;
+
+    /** The active instrument owns both the pad layout and the parsing rules. */
+    private static Instruments.Spec SPEC = Instruments.forId(Instruments.HAND_PAN_9);
+    private static int[] SCALE = SPEC.scale;
+    private static int STEPS = SCALE.length;
+    private static int sSubstitutionCost = SPEC.substitutionCost;
+    private static boolean sDirectMode = !SPEC.degreeMode;
+    private static int sTonicMin = SPEC.tonicMin();
+    private static int sTonicMax = SPEC.tonicMax();
+
     /** Slot order follows the on-screen layout, top row first, so calibration reads naturally. */
-    private static final int[] DEGREE = {1, 2, 3, 3, 4, 5, 6, 7, 6};
+    private static int[] DEGREE = Instruments.forId(Instruments.HAND_PAN_9).degree;
 
     /**
      * Octave offset per slot, measured from the pad that carries do (高音1).
@@ -41,14 +54,10 @@ public final class PadMapper {
      * octave above where the instrument actually plays, and the octave-folding that follows landed
      * almost every note on the three high pads.
      */
-    private static final int[] OCTAVE = {0, 0, 0, -1, -1, -1, -1, -1, -2};
+    private static int[] OCTAVE = Instruments.forId(Instruments.HAND_PAN_9).octave;
 
     /** Human readable name shown during calibration. */
-    public static final String[] LABEL = {
-            "高音 1", "高音 2", "高音 3",
-            "中音 3", "中音 4", "中音 5", "中音 6", "中音 7",
-            "低音 6",
-    };
+    public static String[] LABEL = Instruments.forId(Instruments.HAND_PAN_9).label;
 
     /**
      * Compact display form, used in previews and the practice note list.
@@ -57,12 +66,7 @@ public final class PadMapper {
      * the middle octave stays plain. That matches how the game labels them - a dot above or below
      * the numeral - while staying readable in one character.
      */
-    public static final String[] SHORT = {
-            "①", "②", "③", "3", "4", "5", "6", "7", "⑥",
-    };
-
-    /** Semitone offsets of a major scale. */
-    private static final int[] MAJOR = {0, 2, 4, 5, 7, 9, 11};
+    public static String[] SHORT = Instruments.forId(Instruments.HAND_PAN_9).shortLabel;
 
     /**
      * Scale steps searched above and below the tonic when snapping a pitch.
@@ -74,14 +78,11 @@ public final class PadMapper {
     private static final int MAX_STEP = 84;
 
     /**
-     * Range of do the instrument can actually be tuned to: 低音6 reaches 15 semitones below do and
-     * 高音3 four above, so both ends must stay inside MIDI 0..127.
+     * Semitone distance of each pad from the reference do. In degree mode it is derived from
+     * degree/octave; in fixed-pitch mode it is the measured absolute tuning (relative to C4 = 60),
+     * so a key or register choice can never transpose the instrument.
      */
-    private static final int TONIC_MIN = 15;
-    private static final int TONIC_MAX = 123;
-
-    /** Semitone distance of each pad from do, i.e. {@code midiForSlot(slot, any, x) - x}. */
-    private static final int[] OFFSET = new int[SLOTS];
+    private static int[] OFFSET = new int[SLOTS];
 
     /**
      * What playing the wrong scale degree costs, in semitones of pitch error.
@@ -91,12 +92,50 @@ public final class PadMapper {
      * away), yet keeps a low B on 高音1 (twelve away) instead of 低音6 three semitones away. Those two
      * decisions differ by exactly one semitone of advantage, so the threshold sits between them.
      */
-    private static final int SUBSTITUTION_COST = 9;
+    private static final int SUBSTITUTION_COST = 9; // 手碟's value; see sSubstitutionCost
 
     static {
-        for (int slot = 0; slot < SLOTS; slot++) {
-            OFFSET[slot] = scaleMidi(0, (DEGREE[slot] - 1) + 7 * OCTAVE[slot]);
+        setInstrumentId(Instruments.HAND_PAN_9);
+    }
+
+    /** Switches the active mapping template and rebuilds its derived offsets. */
+    public static void setInstrument(int id) {
+        setInstrumentId(id);
+    }
+
+    private static void setInstrumentId(int id) {
+        Instruments.Spec spec = Instruments.forId(id);
+        sInstrumentId = spec.id;
+        SPEC = spec;
+        DEGREE = spec.degree;
+        OCTAVE = spec.octave;
+        LABEL = spec.label;
+        SHORT = spec.shortLabel;
+        SCALE = spec.scale;
+        STEPS = SCALE.length;
+        sSubstitutionCost = spec.substitutionCost;
+        sDirectMode = !spec.degreeMode;
+        sTonicMin = spec.tonicMin();
+        sTonicMax = spec.tonicMax();
+        OFFSET = new int[spec.slots];
+        for (int slot = 0; slot < spec.slots; slot++) {
+            OFFSET[slot] = spec.degreeMode
+                    ? scaleMidi(0, (DEGREE[slot] - 1) + STEPS * OCTAVE[slot])
+                    : spec.semitone[slot];
         }
+    }
+
+    /** Active instrument's layout and parsing rules. */
+    public static Instruments.Spec spec() {
+        return SPEC;
+    }
+
+    public static int instrumentId() {
+        return sInstrumentId;
+    }
+
+    public static int slotCount() {
+        return DEGREE.length;
     }
 
     private PadMapper() {}
@@ -111,19 +150,19 @@ public final class PadMapper {
 
     /** Pitch of diatonic step {@code n}: 0 is the tonic, 7 the tonic an octave up, -1 the leading tone below. */
     private static int scaleMidi(int tonicMidi, int n) {
-        int octave = Math.floorDiv(n, 7);
-        int index = n - octave * 7;
-        return tonicMidi + 12 * octave + MAJOR[index];
+        int octave = Math.floorDiv(n, STEPS);
+        int index = n - octave * STEPS;
+        return tonicMidi + 12 * octave + SCALE[index];
     }
 
     /** The diatonic step nearest a pitch; ties go to the lower step, as before. */
     static int nearestStep(int midi, int tonicMidi) {
         // A major scale repeats every 12 semitones / 7 steps, so the nearest step is within one
         // octave of the step sitting in the note's own octave. Fifteen candidates is then exact.
-        int rough = Math.floorDiv(midi - tonicMidi, 12) * 7;
+        int rough = Math.floorDiv(midi - tonicMidi, 12) * STEPS;
         int bestStep = rough;
         int bestDist = Integer.MAX_VALUE;
-        for (int n = rough - 7; n <= rough + 7; n++) {
+        for (int n = rough - STEPS; n <= rough + STEPS; n++) {
             int dist = Math.abs(scaleMidi(tonicMidi, n) - midi);
             if (dist < bestDist) {
                 bestDist = dist;
@@ -151,7 +190,7 @@ public final class PadMapper {
     private static int slotForDegree(int degree, int octave) {
         int bestSlot = -1;
         int bestCost = Integer.MAX_VALUE;
-        for (int slot = 0; slot < DEGREE.length; slot++) {
+        for (int slot = 0; slot < slotCount(); slot++) {
             if (DEGREE[slot] != degree) continue;
             int cost = Math.abs(OCTAVE[slot] - octave);
             if (cost < bestCost) {
@@ -165,14 +204,34 @@ public final class PadMapper {
     /** The scale degree a pitch belongs to, snapped to the nearest degree of the key. */
     private static int degreeAt(int midi, int tonicMidi) {
         int step = nearestStep(midi, tonicMidi);
-        return step - Math.floorDiv(step, 7) * 7 + 1;
+        return step - Math.floorDiv(step, STEPS) * STEPS + 1;
     }
 
     /** The pad the note's <em>own</em> degree would use, ignoring any substitution. */
     private static int degreeSlot(int midi, int tonicMidi) {
+        if (sDirectMode) return directSlot(midi, tonicMidi);
         int step = nearestStep(midi, tonicMidi);
-        int octave = Math.floorDiv(step, 7);
-        return slotForDegree(step - octave * 7 + 1, octave);
+        int octave = Math.floorDiv(step, STEPS);
+        return slotForDegree(step - octave * STEPS + 1, octave);
+    }
+
+    /**
+     * Fixed-pitch rule: a note goes to the key whose absolute pitch is nearest. The tonic argument
+     * is deliberately ignored - 天钿变声器 has one fixed tuning, so transposing the song's key
+     * must not move its pads.
+     */
+    private static int directSlot(int midi, int ignoredTonic) {
+        int tonicMidi = SPEC.tabTonicMidi;
+        int bestSlot = -1;
+        int bestDist = Integer.MAX_VALUE;
+        for (int slot = 0; slot < slotCount(); slot++) {
+            int dist = Math.abs(tonicMidi + OFFSET[slot] - midi);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestSlot = slot;
+            }
+        }
+        return bestSlot;
     }
 
     /**
@@ -195,12 +254,13 @@ public final class PadMapper {
      * </pre>
      */
     private static int chooseSlot(int midi, int tonicMidi) {
+        if (sDirectMode) return directSlot(midi, tonicMidi);
         int ownDegree = degreeAt(midi, tonicMidi);
         int bestSlot = -1;
         int bestCost = Integer.MAX_VALUE;
-        for (int slot = 0; slot < SLOTS; slot++) {
+        for (int slot = 0; slot < slotCount(); slot++) {
             int cost = Math.abs(tonicMidi + OFFSET[slot] - midi)
-                    + (DEGREE[slot] == ownDegree ? 0 : SUBSTITUTION_COST);
+                    + (DEGREE[slot] == ownDegree ? 0 : sSubstitutionCost);
             // Strictly better wins; a tie keeps whichever candidate came first, and the loop runs in
             // slot order, so an equal-cost substitute must be rejected explicitly to protect the
             // note's own degree.
@@ -249,6 +309,7 @@ public final class PadMapper {
      * @param melody the notes defining the register - the melody line, not the whole arrangement
      */
     public static int tonicFor(List<RawNote> melody, int rootPc) {
+        if (sDirectMode) return SPEC.tabTonicMidi;
         if (melody == null || melody.isEmpty()) return 60;
 
         int lowest = 127;
@@ -257,7 +318,7 @@ public final class PadMapper {
 
         int best = anchor;
         long bestCost = Long.MAX_VALUE;
-        for (int tonic = TONIC_MIN; tonic <= TONIC_MAX; tonic++) {
+        for (int tonic = sTonicMin; tonic <= sTonicMax; tonic++) {
             if (((tonic - rootPc) % 12 + 12) % 12 != 0) continue;
             long cost = displacement(melody, tonic);
             if (cost < bestCost
@@ -287,9 +348,8 @@ public final class PadMapper {
         for (int i = 0; i < notes.size(); i++) {
             int midi = notes.get(i).midi;
             if (midi < 0 || midi > 127) continue;
-            int slot = degreeSlot(midi, tonicMidi);
-            if (slot < 0) continue;
-            total += Math.abs(tonicMidi + OFFSET[slot] - midi);
+            int slot = sDirectMode ? directSlot(midi, tonicMidi) : degreeSlot(midi, tonicMidi);
+            if (slot >= 0) total += Math.abs(tonicMidi + OFFSET[slot] - midi);
         }
         return total;
     }
@@ -303,7 +363,8 @@ public final class PadMapper {
      */
     public static int midiForSlot(int slot, int rootPc, int tonicMidi) {
         if (slot < 0 || slot >= DEGREE.length) return -1;
-        return scaleMidi(tonicMidi, (DEGREE[slot] - 1) + 7 * OCTAVE[slot]);
+        if (sDirectMode) return SPEC.tabTonicMidi + OFFSET[slot];
+        return scaleMidi(tonicMidi, (DEGREE[slot] - 1) + STEPS * OCTAVE[slot]);
     }
 
     /**
@@ -327,6 +388,7 @@ public final class PadMapper {
      * an ordinary melody also uses F4, G4 and A4, none of which are pads.
      */
     public static boolean looksLikeTablature(List<RawNote> notes) {
+        if (!SPEC.detectTablature) return false;
         if (notes == null || notes.isEmpty()) return false;
         for (int i = 0; i < notes.size(); i++) {
             if (!isPadPitch(notes.get(i).midi)) return false;
@@ -336,8 +398,8 @@ public final class PadMapper {
 
     /** True when a pitch is one of the nine pads in the reference tuning. */
     public static boolean isPadPitch(int midi) {
-        for (int slot = 0; slot < SLOTS; slot++) {
-            if (midiForSlot(slot, TAB_ROOT_PC, TAB_TONIC_MIDI) == midi) return true;
+        for (int slot = 0; slot < slotCount(); slot++) {
+            if (midiForSlot(slot, SPEC.tabRootPc, SPEC.tabTonicMidi) == midi) return true;
         }
         return false;
     }
@@ -348,10 +410,11 @@ public final class PadMapper {
      * @param octaveAware true to let the degree change when that clearly plays closer to the written
      *                    pitch (see {@link #chooseSlot}); false to keep every note on its own degree
      *                    and only choose which octave of it to use.
-     * @return pad slot 0..{@link #SLOTS}-1, or -1 when the pitch cannot be placed.
+     * @return pad slot 0..{@code slotCount()}-1, or -1 when the pitch cannot be placed.
      */
     public static int slotFor(int midi, int rootPc, int tonicMidi, boolean octaveAware) {
         if (midi < 0 || midi > 127) return -1;
+        if (sDirectMode) return directSlot(midi, tonicMidi);
         if (octaveAware) return chooseSlot(midi, tonicMidi);
         return degreeSlot(midi, tonicMidi);
     }

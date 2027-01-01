@@ -1,6 +1,8 @@
 package com.handpan.autoplay;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -39,12 +41,36 @@ public class MainActivity extends Activity {
     private TextView tvStatus;
     private TextView tvPreview;
     private Spinner spMode;
+    private TextView tvInstrument;
     private Spinner spKey;
     private Spinner spChord;
     private EditText etBpm;
     private EditText etSpeed;
     private CheckBox cbZero;
     private Button btnPlay;
+    private Button btnGroup;
+    /** Guards the chord spinner while it is rebuilt, so its own callback cannot overwrite the value. */
+    private boolean chordSyncing;
+    /** URI of the first-song load in flight, plus a generation so a stale load cannot clobber UI. */
+    private String openingFirstUri;
+    private int firstSongGeneration;
+
+    private final AdapterView.OnItemSelectedListener chordListener =
+            new AdapterView.OnItemSelectedListener() {
+                @Override
+                public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                    if (chordSyncing) return;
+                    int[] options = AppPrefs.maxChordOptions();
+                    if (position < options.length) {
+                        AppPrefs.setChordLimit(MainActivity.this, options[position]);
+                    }
+                    onParamsChanged();
+                }
+
+                @Override
+                public void onNothingSelected(AdapterView<?> parent) {
+                }
+            };
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Random random = new Random();
@@ -83,13 +109,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
-        setTitle("手碟自动演奏");
+        setTitle("洛克乐器大师");
+        AppPrefs.restoreInstrument(this);
 
         tvSong = (TextView) findViewById(R.id.tv_song);
         tvStatus = (TextView) findViewById(R.id.tv_status);
         tvPreview = (TextView) findViewById(R.id.tv_preview);
         spMode = (Spinner) findViewById(R.id.sp_mode);
         btnPlay = (Button) findViewById(R.id.btn_play);
+        tvInstrument = (TextView) findViewById(R.id.tv_instrument);
 
         ArrayAdapter<String> modes = new ArrayAdapter<String>(this,
                 android.R.layout.simple_spinner_item, AppPrefs.MODE_LABELS);
@@ -107,7 +135,9 @@ public class MainActivity extends Activity {
             }
         });
 
+        refreshInstrumentLabel();
         setupParams();
+        setupGroupButton();
 
         findViewById(R.id.btn_auto_parse).setOnClickListener(new View.OnClickListener() {
             @Override
@@ -169,11 +199,148 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        syncGroupFromPrefs();
         if (Session.version() != shownVersion) {
             shownVersion = Session.version();
             syncParamsFromPrefs();
             refreshSong();
         }
+        // A killed/restarted process has an empty Session even though a group with songs is active.
+        // Keep the same promise as a group switch: never show "还没有选择曲目" with a usable group.
+        if (Session.uri() == null) autoSelectFirstInGroup(AppPrefs.getActiveGroup(this), false);
+    }
+
+    // ---------------------------------------------------------------- active group
+
+    /** Group picker on the play screen: no need to open the song library just to switch groups. */
+    private void setupGroupButton() {
+        btnGroup = (Button) findViewById(R.id.btn_group);
+        btnGroup.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showGroupPicker();
+            }
+        });
+        refreshGroupButton();
+    }
+
+    /** Re-syncs the group control and instrument selector after another screen changed them. */
+    private void syncGroupFromPrefs() {
+        refreshGroupButton();
+        refreshInstrumentLabel();
+    }
+
+    /** The instrument on the play screen is read-only: it follows the group's anchor. */
+    private void refreshInstrumentLabel() {
+        if (tvInstrument != null) tvInstrument.setText(AppPrefs.instrumentName(this));
+        refreshKeyControl();
+    }
+
+    /** A fixed-pitch instrument has no key to choose: show its fixed root and keep it read-only. */
+    private void refreshKeyControl() {
+        if (spKey == null) return;
+        Instruments.Spec spec = PadMapper.spec();
+        boolean fixed = !spec.detectKey;
+        spKey.setEnabled(!fixed);
+        if (fixed) {
+            AppPrefs.setKey(this, KeyDetector.KEYS[spec.fixedRootPc]);
+            spKey.setSelection(spec.fixedRootPc);
+        }
+    }
+
+    private void showGroupPicker() {
+        final List<String> values = new ArrayList<String>();
+        final List<String> labels = new ArrayList<String>();
+        List<String> groups = SongLibrary.groups(this);
+        for (int i = 0; i < groups.size(); i++) {
+            values.add(groups.get(i));
+            labels.add(groups.get(i) + "（" + SongLibrary.groupInstrumentName(this, groups.get(i))
+                    + " · " + SongLibrary.listInGroup(this, groups.get(i)).size() + " 首）");
+        }
+        String[] items = labels.toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setTitle("选择演奏分组")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        applyGroup(values.get(which));
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** One action switches the group, its instrument and everything derived from that instrument. */
+    private void applyGroup(String group) {
+        AppPrefs.setActiveGroup(this, group);
+        int instrument = SongLibrary.groupInstrument(this, group);
+        if (instrument != AppPrefs.getInstrumentId(this)) {
+            AppPrefs.setInstrumentId(this, instrument);
+            refreshChordOptions();
+            syncParamsFromPrefs();
+        }
+        refreshGroupButton();
+        refreshInstrumentLabel();
+        setStatus("已选「" + SongLibrary.groupLabel(group) + "」，乐器自动切到「"
+                + SongLibrary.groupInstrumentName(this, group) + "」，组内 " + playlist().size()
+                + " 首；解析、键位、预览、组内循环与悬浮条换歌都按这套规则走。");
+        autoSelectFirstInGroup(group, true);
+    }
+
+    /**
+     * A group switch is a song switch too: load the first entry of the group's play order, so the
+     * play screen never sits there with "还没有选择曲目" while a group full of songs is selected.
+     * Also used on a fresh process: same rule, no "已切到" wording.
+     */
+    private void autoSelectFirstInGroup(final String group, final boolean groupSwitch) {
+        List<SongLibrary.Entry> ordered = SongLibrary.listInGroup(this, group);
+        if (ordered.isEmpty()) {
+            if (groupSwitch) setStatus("分组「" + group + "」还没有曲目，先到【曲目库】导入一首。");
+            return;
+        }
+        final SongLibrary.Entry first = ordered.get(0);
+        if (first.uri.equals(Session.uri())) return; // already the current song
+        if (first.uri.equals(openingFirstUri)) return; // same async load is already running
+        openingFirstUri = first.uri;
+        final int generation = ++firstSongGeneration;
+        SongOpener.open(this, first, new SongOpener.Callback() {
+            @Override
+            public void onStatus(String message) {
+                if (generation != firstSongGeneration) return;
+                setStatus(message);
+            }
+
+            @Override
+            public void onOpened(SongLibrary.Entry entry) {
+                if (generation != firstSongGeneration) return;
+                openingFirstUri = null;
+                shownVersion = Session.version();
+                syncParamsFromPrefs();
+                refreshSong();
+                setStatus((groupSwitch ? "已切到「" + group + "」，" : "")
+                        + "自动选中组内第一首「" + entry.name + "」。");
+            }
+
+            @Override
+            public void onError(String message) {
+                if (generation != firstSongGeneration) return;
+                openingFirstUri = null;
+                setStatus(message);
+            }
+        });
+    }
+
+    private void refreshGroupButton() {
+        if (btnGroup == null) return;
+        String active = AppPrefs.getActiveGroup(this);
+        btnGroup.setText(SongLibrary.groupLabel(active) + " · "
+                + SongLibrary.groupInstrumentName(this, active) + " · "
+                + playlist().size() + " 首");
+    }
+
+    /** The playlist every chained-playback path uses: only the active group's songs. */
+    private List<SongLibrary.Entry> playlist() {
+        return SongLibrary.listInGroup(this, AppPrefs.getActiveGroup(this));
     }
 
     // ------------------------------------------------------------------ display
@@ -191,9 +358,10 @@ public class MainActivity extends Activity {
     private void refreshSongTitle() {
         SongLoader.Song song = Session.song();
         if (song == null) return;
+        String instName = AppPrefs.instrumentName(this);
         tvSong.setText(song.name + "\n" + song.notes.size() + " 个音符 · "
                 + song.lengthMs / 1000 + " 秒 · " + AppPrefs.getKey(this) + " 调 · 和弦上限 "
-                + AppPrefs.getChordLimit(this));
+                + AppPrefs.getChordLimit(this) + " · " + instName);
     }
 
     /** Draws the pad sequence for the settings currently stored in {@link AppPrefs}. */
@@ -213,20 +381,24 @@ public class MainActivity extends Activity {
                 AppPrefs.getUseZeroPad(this), 1.0f, chord);
         StringBuilder preview = new StringBuilder();
         int maxVoices = 0;
+        int holdHits = 0;
         int shown = 0;
         for (int i = 0; i < hits.size() && shown < 60; i++) {
-            int[] slots = hits.get(i).slots;
+            TapPlanner.Hit hit = hits.get(i);
+            int[] slots = hit.slots;
             if (slots.length > maxVoices) maxVoices = slots.length;
+            if (hit.hasHold()) holdHits++;
             for (int s = 0; s < slots.length; s++) {
                 if (s > 0) preview.append('+');
                 preview.append(PadMapper.shortOf(slots[s]));
+                if (hit.holdMs[s] > TapPlanner.TAP_MS) preview.append('~');
             }
             preview.append(' ');
             shown++;
         }
         tvPreview.setText("【" + AppPrefs.getKey(this) + " 调】共 " + hits.size() + " 次点击，最多同时 "
-                + maxVoices + " 个键（上限 " + chord + "）\n前 " + shown
-                + " 次（' = 高八度，, = 低八度，+ = 同时按下）：\n" + preview
+                + maxVoices + " 个键（上限 " + chord + "），其中 " + holdHits + " 次含长按\n前 " + shown
+                + " 次（' = 高八度，, = 低八度，+ = 同时按下，~ = 长按连音）：\n" + preview
                 + "\n\n改【设置】里的参数后回到这里会自动刷新。");
     }
 
@@ -298,20 +470,23 @@ public class MainActivity extends Activity {
             TapPlanner.Hit hit = hits.get(i);
             float[] xs = new float[hit.slots.length];
             float[] ys = new float[hit.slots.length];
+            long[] holdMs = new long[hit.slots.length];
             int n = 0;
             for (int s = 0; s < hit.slots.length; s++) {
                 float[] p = AppPrefs.getPad(this, hit.slots[s]);
                 if (p == null) continue;
                 xs[n] = p[0];
                 ys[n] = p[1];
+                holdMs[n] = hit.holdMs[s];
                 n++;
             }
             if (n == 0) continue;
             if (n < xs.length) {
                 xs = java.util.Arrays.copyOf(xs, n);
                 ys = java.util.Arrays.copyOf(ys, n);
+                holdMs = java.util.Arrays.copyOf(holdMs, n);
             }
-            taps.add(new Playback.Tap(xs, ys, hit.atMs));
+            taps.add(new Playback.Tap(xs, ys, hit.atMs, holdMs));
         }
         return taps;
     }
@@ -322,7 +497,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (!AppPrefs.hasCalibration(this)) {
-            setStatus("琴键还没校准完整（" + AppPrefs.calibratedCount(this) + "/" + AppPrefs.SLOTS
+            setStatus("琴键还没校准完整（" + AppPrefs.calibratedCount(this) + "/" + AppPrefs.slotCount()
                     + "）。到【设置】里点【校准琴键】。");
             return;
         }
@@ -400,18 +575,12 @@ public class MainActivity extends Activity {
             setStatus("没有可弹奏的音符。");
             return;
         }
-        if (!HandpanAccessibilityService.isReady()) {
-            // The service can still be on its way up. Wait for it rather than dropping the run -
-            // this is the same hole that made 试弹 fail right after the switch was turned on.
-            whenServiceReady(new Runnable() {
-                @Override
-                public void run() {
-                    beginRun(taps);
-                }
-            });
-            return;
-        }
-        beginRun(taps);
+        whenServiceReady(new Runnable() {
+            @Override
+            public void run() {
+                beginRun(taps);
+            }
+        });
     }
 
     private void beginRun(List<Playback.Tap> taps) {
@@ -473,9 +642,10 @@ public class MainActivity extends Activity {
      * countdown would just be in the way.
      */
     private void switchSong(int delta) {
-        List<SongLibrary.Entry> entries = SongLibrary.list(this);
+        List<SongLibrary.Entry> entries = playlist();
         if (entries.isEmpty()) {
-            setStatus("曲目库是空的，先到【曲目库】导入曲子。");
+            setStatus("分组「" + SongLibrary.groupLabel(AppPrefs.getActiveGroup(this))
+                    + "」里没有曲目，先切换分组或到【曲目库】导入。");
             return;
         }
         List<String> uris = new ArrayList<String>();
@@ -566,7 +736,6 @@ public class MainActivity extends Activity {
         setStatus("已停止。");
     }
 
-
     // ------------------------------------------------------------------ playback parameters
 
     /** Wires the parameter controls that sit right under the song title. */
@@ -582,15 +751,7 @@ public class MainActivity extends Activity {
         keys.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spKey.setAdapter(keys);
 
-        List<String> chords = new ArrayList<String>();
-        for (int i = 0; i < AppPrefs.MAX_CHORD_OPTIONS.length; i++) {
-            int n = AppPrefs.MAX_CHORD_OPTIONS[i];
-            chords.add(n + " 个键" + (n == AppPrefs.DEFAULT_CHORD ? "（默认）" : ""));
-        }
-        ArrayAdapter<String> chordAdapter = new ArrayAdapter<String>(this,
-                android.R.layout.simple_spinner_item, chords);
-        chordAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spChord.setAdapter(chordAdapter);
+        refreshChordOptions();
 
         spKey.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
@@ -603,17 +764,7 @@ public class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
-        spChord.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                AppPrefs.setChordLimit(MainActivity.this, AppPrefs.MAX_CHORD_OPTIONS[position]);
-                onParamsChanged();
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
-        });
+        spChord.setOnItemSelectedListener(chordListener);
         cbZero.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -652,20 +803,49 @@ public class MainActivity extends Activity {
             if (KeyDetector.KEYS[i].equals(key)) spKey.setSelection(i);
         }
         int chord = AppPrefs.getChordLimit(this);
-        for (int i = 0; i < AppPrefs.MAX_CHORD_OPTIONS.length; i++) {
-            if (AppPrefs.MAX_CHORD_OPTIONS[i] == chord) spChord.setSelection(i);
+        int[] options = AppPrefs.maxChordOptions();
+        for (int i = 0; i < options.length; i++) {
+            if (options[i] == chord) spChord.setSelection(i);
         }
         String bpm = String.valueOf(AppPrefs.getBpm(this));
         if (!bpm.equals(etBpm.getText().toString())) etBpm.setText(bpm);
         String speed = String.valueOf(AppPrefs.getSpeed(this));
         if (!speed.equals(etSpeed.getText().toString())) etSpeed.setText(speed);
         cbZero.setChecked(AppPrefs.getUseZeroPad(this));
+        refreshInstrumentLabel();
     }
 
     /** The preview is the point of editing these in place, so redraw it on every change. */
     private void onParamsChanged() {
         refreshSongTitle();
         renderPreview();
+    }
+
+    /** Rebuilds the chord-limit choices when the instrument (and therefore its rules) changes. */
+    private void refreshChordOptions() {
+        if (spChord == null) return;
+        // setAdapter fires onItemSelected(0); read the saved value first and mute the callback
+        // while rebuilding, or every instrument switch would silently reset the limit to 1.
+        int chord = AppPrefs.getChordLimit(this);
+        int[] options = AppPrefs.maxChordOptions();
+        List<String> labels = new ArrayList<String>();
+        for (int i = 0; i < options.length; i++) {
+            int n = options[i];
+            labels.add(n + " 个键" + (n == AppPrefs.DEFAULT_CHORD ? "（默认）" : ""));
+        }
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        chordSyncing = true;
+        spChord.setOnItemSelectedListener(null);
+        spChord.setAdapter(adapter);
+        int selected = 0;
+        for (int i = 0; i < options.length; i++) {
+            if (options[i] == chord) selected = i;
+        }
+        spChord.setSelection(selected);
+        chordSyncing = false;
+        spChord.setOnItemSelectedListener(chordListener);
     }
 
     private static float number(String text, float fallback, float min, float max) {
@@ -776,10 +956,11 @@ public class MainActivity extends Activity {
         int mode = AppPrefs.getPlayMode(this);
         // The bar is left alone: startCountdown replaces it, and if loading the next song fails the
         // user still has a working 停止 instead of no controls at all.
-        List<SongLibrary.Entry> entries = SongLibrary.list(this);
+        List<SongLibrary.Entry> entries = playlist();
         if (entries.size() < 2) {
-            setStatus("演奏完成。曲目库里只有 " + entries.size() + " 首，无法继续"
-                    + (mode == AppPrefs.MODE_RANDOM ? "随机" : "顺序") + "演奏。");
+            setStatus("演奏完成。分组「" + SongLibrary.groupLabel(AppPrefs.getActiveGroup(this))
+                    + "」里只有 " + entries.size() + " 首，无法继续"
+                    + (mode == AppPrefs.MODE_RANDOM ? "随机" : "循环") + "演奏。");
             return;
         }
         List<String> uris = new ArrayList<String>();
@@ -790,35 +971,26 @@ public class MainActivity extends Activity {
                 : PlaylistNavigator.step(index, 1, entries.size());
         if (next < 0) next = 0;
         SongLibrary.Entry entry = entries.get(next);
-        setStatus((mode == AppPrefs.MODE_RANDOM ? "随机" : "顺序")
+        setStatus((mode == AppPrefs.MODE_RANDOM ? "组内随机" : "组内循环")
                 + "演奏下一首：" + entry.name + " …");
         loadForChain(entry, true);
     }
 
     /** Loads a song for chained playback, preferring its snapshot, then starts the countdown. */
     private void loadForChain(final SongLibrary.Entry entry, final boolean withCountdown) {
-        SongCache.Snapshot snapshot = SongCache.load(this, entry.uri);
-        if (snapshot != null) {
-            applySnapshot(entry.uri, snapshot);
-            shownVersion = Session.version();
-            refreshSong();
-            if (withCountdown) {
-                setStatus("下一首（来自存档）：" + snapshot.song.name + "　准备演奏…");
-                startCountdown();
-            } else {
-                startNow();
-            }
-            return;
-        }
-        setStatus("下一首：" + entry.name + " 还没存档，正在解析…（在【曲目库】按【手动保存】可免去这一步）");
-        Loader.load(this, android.net.Uri.parse(entry.uri), new Loader.Callback() {
+        SongOpener.open(this, entry, new SongOpener.Callback() {
             @Override
-            public void onLoaded(android.net.Uri uri, SongLoader.Song song) {
-                Session.set(uri.toString(), song);
+            public void onStatus(String message) {
+                // onOpened reports the result; the opener's progress text is only useful on the
+                // library screen, not while a song is being chained in from inside the game.
+            }
+
+            @Override
+            public void onOpened(SongLibrary.Entry opened) {
                 shownVersion = Session.version();
                 refreshSong();
                 if (withCountdown) {
-                    setStatus("下一首：" + song.name + "　准备演奏…");
+                    setStatus("下一首：" + currentName() + "　准备演奏…");
                     startCountdown();
                 } else {
                     startNow();
@@ -826,19 +998,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onError(android.net.Uri uri, Throwable error) {
+            public void onError(String message) {
                 OverlayController.hideStopButton();
-                setStatus("下一首载入失败：" + entry.name + " —— " + Loader.describe(error));
+                setStatus("下一首" + message);
             }
         });
-    }
-
-    private void applySnapshot(String uri, SongCache.Snapshot snapshot) {
-        Session.set(uri, snapshot.song);
-        AppPrefs.setKey(this, snapshot.key);
-        if (snapshot.bpm > 0) AppPrefs.setBpm(this, snapshot.bpm);
-        AppPrefs.setUseZeroPad(this, snapshot.octaveAware);
-        AppPrefs.setChordLimit(this, snapshot.maxChord);
     }
 
     // ------------------------------------------------------------------ util
@@ -850,8 +1014,9 @@ public class MainActivity extends Activity {
 
     private String modeDescription() {
         int mode = AppPrefs.getPlayMode(this);
-        if (mode == AppPrefs.MODE_RANDOM) return "随机演奏";
-        if (mode == AppPrefs.MODE_SEQUENCE) return "顺序演奏";
+        String group = SongLibrary.groupLabel(AppPrefs.getActiveGroup(this));
+        if (mode == AppPrefs.MODE_RANDOM) return "组内随机演奏（" + group + "）";
+        if (mode == AppPrefs.MODE_SEQUENCE) return "组内循环演奏（" + group + "）";
         return "单曲循环";
     }
 
